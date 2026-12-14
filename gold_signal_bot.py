@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Daily Gold & Currency Signal Bot (Iran Market)
-- Fetches prices
+- Fetches prices including EUR/USD and Euro
 - Appends to Google Sheet
 - Calculates improved bubble signals
 - Sends report to Telegram
@@ -14,7 +14,6 @@ from google.oauth2.service_account import Credentials
 import jdatetime
 import json
 
-# ==================== Config ====================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
@@ -45,12 +44,14 @@ def fetch_prices():
         "ons": None,
         "dollar": None,
         "dirham": None,
+        "eurusd": None,
+        "euro": None,
         "gold18": None,
         "mazaneh": None,
         "coin": None,
     }
 
-    # Global gold
+    # Global gold (XAUUSD)
     try:
         r = requests.get("https://api.gold-api.com/price/XAU", timeout=10)
         if r.status_code == 200:
@@ -58,7 +59,18 @@ def fetch_prices():
     except Exception as e:
         print("Gold API error:", e)
 
-    # Iranian market - TGJU returns values in Rial
+    # EUR/USD from a free FX source
+    try:
+        r = requests.get("https://api.exchangerate-api.com/v4/latest/EUR", timeout=10)
+        if r.status_code == 200:
+            data = r.json()
+            # rates["USD"] = how many USD per 1 EUR → this is EURUSD
+            if "rates" in data and "USD" in data["rates"]:
+                prices["eurusd"] = float(data["rates"]["USD"])
+    except Exception as e:
+        print("EURUSD API error:", e)
+
+    # Iranian market - TGJU (values in Rial → convert to Toman)
     try:
         r = requests.get("https://call.tgju.org/ajax.json", timeout=15)
         if r.status_code == 200:
@@ -71,7 +83,6 @@ def fetch_prices():
                 raw = clean_number(current[key].get("p"))
                 if raw is None:
                     return None
-                # TGJU prices are in Rial → convert to Toman
                 return raw / 10
 
             prices["dollar"] = rial_to_toman("price_dollar_rl")
@@ -79,9 +90,14 @@ def fetch_prices():
             prices["coin"] = rial_to_toman("sekee")
             prices["mazaneh"] = rial_to_toman("mesghal")
             prices["dirham"] = rial_to_toman("price_aed")
+            prices["euro"] = rial_to_toman("price_eur")
 
     except Exception as e:
         print("TGJU error:", e)
+
+    # Fallback: if euro not found from TGJU but we have dollar + eurusd
+    if prices["euro"] is None and prices["dollar"] and prices["eurusd"]:
+        prices["euro"] = round(prices["dollar"] * prices["eurusd"])
 
     return prices
 
@@ -179,14 +195,15 @@ def append_to_sheet(prices):
         prices.get("ons"),
         prices.get("dollar"),
         prices.get("dirham"),
-        "",
-        "",
+        prices.get("eurusd"),   # یورو به دلار
+        prices.get("euro"),     # یورو (تومان)
         prices.get("gold18"),
         prices.get("mazaneh"),
         prices.get("coin"),
     ]
     sheet.append_row(row, value_input_option="USER_ENTERED")
     print("Row appended to Google Sheet successfully.")
+    print("Row data:", row)
 
 
 def send_telegram(prices, signals):
@@ -204,6 +221,8 @@ def send_telegram(prices, signals):
 • انس: `{prices.get('ons')}`
 • دلار: `{prices.get('dollar')}`
 • درهم: `{prices.get('dirham')}`
+• یورو/دلار: `{prices.get('eurusd')}`
+• یورو: `{prices.get('euro')}`
 • طلای ۱۸: `{prices.get('gold18')}`
 • مظنه: `{prices.get('mazaneh')}`
 • سکه: `{prices.get('coin')}`
