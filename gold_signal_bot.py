@@ -19,8 +19,10 @@ import json
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")  # full JSON as string
-SHEET_NAME = os.getenv("SHEET_NAME", "Gold_Sheet_Improved_Logic")
-WORKSHEET_NAME = os.getenv("WORKSHEET_NAME", "Daily_Data")
+
+# If secret is empty string, fall back to default
+SHEET_NAME = os.getenv("SHEET_NAME") or "Gold_Sheet_Improved_Logic"
+WORKSHEET_NAME = os.getenv("WORKSHEET_NAME") or "Daily_Data"
 
 # Transaction costs (improved logic)
 COST_GOLD18 = 0.01
@@ -30,6 +32,29 @@ COST_DOLLAR = 0.004
 
 def get_persian_date():
     return jdatetime.datetime.now().strftime("%Y/%m/%d")
+
+
+def clean_number(val):
+    """Convert string like '25,048,000' or '250480000' to float."""
+    if val is None:
+        return None
+    try:
+        return float(str(val).replace(",", "").replace(" ", ""))
+    except Exception:
+        return None
+
+
+def to_toman(value):
+    """
+    TGJU usually returns prices in Rial.
+    If the number is very large, convert Rial -> Toman (divide by 10).
+    """
+    if value is None:
+        return None
+    # Heuristic: gold18 around 25_000_000 toman, if > 100_000_000 treat as Rial
+    if value > 100_000_000:
+        return value / 10
+    return value
 
 
 def fetch_prices():
@@ -51,32 +76,32 @@ def fetch_prices():
     except Exception as e:
         print("Gold API error:", e)
 
-    # 2) Iranian market (tgju style endpoint - structure may change)
+    # 2) Iranian market (tgju)
     try:
         r = requests.get("https://call.tgju.org/ajax.json", timeout=15)
         if r.status_code == 200:
             data = r.json()
             current = data.get("current", {})
 
-            def clean(val):
-                if not val:
-                    return None
-                return float(str(val).replace(",", "").replace(" ", ""))
-
             if "price_dollar_rl" in current:
-                prices["dollar"] = clean(current["price_dollar_rl"].get("p")) / 10  # Rial -> Toman
+                raw = clean_number(current["price_dollar_rl"].get("p"))
+                prices["dollar"] = to_toman(raw)
 
             if "geram18" in current:
-                prices["gold18"] = clean(current["geram18"].get("p"))
+                raw = clean_number(current["geram18"].get("p"))
+                prices["gold18"] = to_toman(raw)
 
             if "sekee" in current:
-                prices["coin"] = clean(current["sekee"].get("p"))
+                raw = clean_number(current["sekee"].get("p"))
+                prices["coin"] = to_toman(raw)
 
             if "mesghal" in current:
-                prices["mazaneh"] = clean(current["mesghal"].get("p"))
+                raw = clean_number(current["mesghal"].get("p"))
+                prices["mazaneh"] = to_toman(raw)
 
             if "price_aed" in current:
-                prices["dirham"] = clean(current["price_aed"].get("p")) / 10
+                raw = clean_number(current["price_aed"].get("p"))
+                prices["dirham"] = to_toman(raw)
 
     except Exception as e:
         print("TGJU error:", e)
@@ -172,8 +197,21 @@ def get_gspread_client():
 
 
 def append_to_sheet(prices):
+    print(f"Opening sheet: name='{SHEET_NAME}', worksheet='{WORKSHEET_NAME}'")
     client = get_gspread_client()
-    sheet = client.open(SHEET_NAME).worksheet(WORKSHEET_NAME)
+
+    try:
+        spreadsheet = client.open(SHEET_NAME)
+    except Exception as e:
+        # Try opening by key if name fails
+        print(f"open by name failed: {e}")
+        raise
+
+    try:
+        sheet = spreadsheet.worksheet(WORKSHEET_NAME)
+    except Exception as e:
+        print(f"worksheet not found, available sheets: {[ws.title for ws in spreadsheet.worksheets()]}")
+        raise
 
     row = [
         get_persian_date(),
@@ -187,7 +225,7 @@ def append_to_sheet(prices):
         prices.get("coin"),
     ]
     sheet.append_row(row, value_input_option="USER_ENTERED")
-    print("Row appended to Google Sheet.")
+    print("Row appended to Google Sheet successfully.")
 
 
 def send_telegram(prices, signals):
@@ -227,6 +265,8 @@ def send_telegram(prices, signals):
 
 def main():
     print("=== Gold Signal Bot started ===")
+    print(f"SHEET_NAME={SHEET_NAME!r}  WORKSHEET_NAME={WORKSHEET_NAME!r}")
+
     prices = fetch_prices()
     print("Prices:", prices)
 
@@ -236,12 +276,12 @@ def main():
     try:
         append_to_sheet(prices)
     except Exception as e:
-        print("Sheet error:", e)
+        print("Sheet error:", type(e).__name__, str(e))
 
     try:
         send_telegram(prices, signals)
     except Exception as e:
-        print("Telegram error:", e)
+        print("Telegram error:", type(e).__name__, str(e))
 
     print("=== Done ===")
 
