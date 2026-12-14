@@ -11,20 +11,17 @@ import os
 import requests
 import gspread
 from google.oauth2.service_account import Credentials
-from datetime import datetime
 import jdatetime
 import json
 
-# ==================== Config from environment ====================
+# ==================== Config ====================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")  # full JSON as string
+GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
 
-# If secret is empty string, fall back to default
 SHEET_NAME = os.getenv("SHEET_NAME") or "Gold_Sheet_Improved_Logic"
 WORKSHEET_NAME = os.getenv("WORKSHEET_NAME") or "Daily_Data"
 
-# Transaction costs (improved logic)
 COST_GOLD18 = 0.01
 COST_COIN = 0.018
 COST_DOLLAR = 0.004
@@ -35,7 +32,6 @@ def get_persian_date():
 
 
 def clean_number(val):
-    """Convert string like '25,048,000' or '250480000' to float."""
     if val is None:
         return None
     try:
@@ -44,21 +40,7 @@ def clean_number(val):
         return None
 
 
-def to_toman(value):
-    """
-    TGJU usually returns prices in Rial.
-    If the number is very large, convert Rial -> Toman (divide by 10).
-    """
-    if value is None:
-        return None
-    # Heuristic: gold18 around 25_000_000 toman, if > 100_000_000 treat as Rial
-    if value > 100_000_000:
-        return value / 10
-    return value
-
-
 def fetch_prices():
-    """Fetch current prices from available sources."""
     prices = {
         "ons": None,
         "dollar": None,
@@ -68,7 +50,7 @@ def fetch_prices():
         "coin": None,
     }
 
-    # 1) Global gold (XAUUSD)
+    # Global gold
     try:
         r = requests.get("https://api.gold-api.com/price/XAU", timeout=10)
         if r.status_code == 200:
@@ -76,32 +58,27 @@ def fetch_prices():
     except Exception as e:
         print("Gold API error:", e)
 
-    # 2) Iranian market (tgju)
+    # Iranian market - TGJU returns values in Rial
     try:
         r = requests.get("https://call.tgju.org/ajax.json", timeout=15)
         if r.status_code == 200:
             data = r.json()
             current = data.get("current", {})
 
-            if "price_dollar_rl" in current:
-                raw = clean_number(current["price_dollar_rl"].get("p"))
-                prices["dollar"] = to_toman(raw)
+            def rial_to_toman(key):
+                if key not in current:
+                    return None
+                raw = clean_number(current[key].get("p"))
+                if raw is None:
+                    return None
+                # TGJU prices are in Rial → convert to Toman
+                return raw / 10
 
-            if "geram18" in current:
-                raw = clean_number(current["geram18"].get("p"))
-                prices["gold18"] = to_toman(raw)
-
-            if "sekee" in current:
-                raw = clean_number(current["sekee"].get("p"))
-                prices["coin"] = to_toman(raw)
-
-            if "mesghal" in current:
-                raw = clean_number(current["mesghal"].get("p"))
-                prices["mazaneh"] = to_toman(raw)
-
-            if "price_aed" in current:
-                raw = clean_number(current["price_aed"].get("p"))
-                prices["dirham"] = to_toman(raw)
+            prices["dollar"] = rial_to_toman("price_dollar_rl")
+            prices["gold18"] = rial_to_toman("geram18")
+            prices["coin"] = rial_to_toman("sekee")
+            prices["mazaneh"] = rial_to_toman("mesghal")
+            prices["dirham"] = rial_to_toman("price_aed")
 
     except Exception as e:
         print("TGJU error:", e)
@@ -110,7 +87,6 @@ def fetch_prices():
 
 
 def calculate_signals(prices):
-    """Improved bubble logic."""
     result = {
         "gold18_signal": "نامشخص",
         "gold18_bubble_real": None,
@@ -126,7 +102,6 @@ def calculate_signals(prices):
     coin = prices.get("coin")
     dirham = prices.get("dirham")
 
-    # Gold 18
     if ons and dollar and gold18 and ons > 0 and dollar > 0:
         theoretical = ons * dollar / 31.103431 * 0.75
         bubble_raw = (gold18 / theoretical) - 1
@@ -144,7 +119,6 @@ def calculate_signals(prices):
         else:
             result["gold18_signal"] = "نگهداری"
 
-    # Emami Coin
     if ons and dollar and coin and ons > 0 and dollar > 0:
         theoretical = ons * dollar / 31.103431 * 7.322382
         bubble_raw = (coin / theoretical) - 1
@@ -162,7 +136,6 @@ def calculate_signals(prices):
         else:
             result["coin_signal"] = "نگهداری"
 
-    # Dollar vs Dirham
     if dirham and dollar and dirham > 0:
         theoretical = dirham * 3.673
         bubble_raw = (dollar / theoretical) - 1
@@ -185,8 +158,7 @@ def calculate_signals(prices):
 
 def get_gspread_client():
     if not GOOGLE_CREDENTIALS_JSON:
-        raise ValueError("GOOGLE_CREDENTIALS_JSON environment variable is missing")
-
+        raise ValueError("GOOGLE_CREDENTIALS_JSON is missing")
     info = json.loads(GOOGLE_CREDENTIALS_JSON)
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
@@ -199,27 +171,16 @@ def get_gspread_client():
 def append_to_sheet(prices):
     print(f"Opening sheet: name='{SHEET_NAME}', worksheet='{WORKSHEET_NAME}'")
     client = get_gspread_client()
-
-    try:
-        spreadsheet = client.open(SHEET_NAME)
-    except Exception as e:
-        # Try opening by key if name fails
-        print(f"open by name failed: {e}")
-        raise
-
-    try:
-        sheet = spreadsheet.worksheet(WORKSHEET_NAME)
-    except Exception as e:
-        print(f"worksheet not found, available sheets: {[ws.title for ws in spreadsheet.worksheets()]}")
-        raise
+    spreadsheet = client.open(SHEET_NAME)
+    sheet = spreadsheet.worksheet(WORKSHEET_NAME)
 
     row = [
         get_persian_date(),
         prices.get("ons"),
         prices.get("dollar"),
         prices.get("dirham"),
-        "",  # EURUSD
-        "",  # Euro
+        "",
+        "",
         prices.get("gold18"),
         prices.get("mazaneh"),
         prices.get("coin"),
@@ -230,7 +191,7 @@ def append_to_sheet(prices):
 
 def send_telegram(prices, signals):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram credentials missing, skip sending.")
+        print("Telegram credentials missing")
         return
 
     def fmt(x):
