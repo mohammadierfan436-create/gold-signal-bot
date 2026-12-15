@@ -2,9 +2,9 @@
 """
 Daily Gold & Currency Signal Bot (Iran Market)
 - Fetches prices including EUR/USD and Euro
-- Appends to Google Sheet
+- Appends to Google Sheet (by ID preferred)
 - Calculates improved bubble signals
-- Sends report to Telegram
+- Sends report to Telegram (includes sheet status)
 """
 
 import os
@@ -18,8 +18,10 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
 
-SHEET_NAME = os.getenv("SHEET_NAME") or "Gold_Sheet_Improved_Logic"
-WORKSHEET_NAME = os.getenv("WORKSHEET_NAME") or "Daily_Data"
+# Prefer SHEET_ID (spreadsheet key from URL). Name is fallback only.
+SHEET_ID = (os.getenv("SHEET_ID") or "").strip()
+SHEET_NAME = (os.getenv("SHEET_NAME") or "Gold_Sheet_Improved_Logic").strip()
+WORKSHEET_NAME = (os.getenv("WORKSHEET_NAME") or "Daily_Data").strip()
 
 COST_GOLD18 = 0.01
 COST_COIN = 0.018
@@ -51,7 +53,6 @@ def fetch_prices():
         "coin": None,
     }
 
-    # Global gold (XAUUSD)
     try:
         r = requests.get("https://api.gold-api.com/price/XAU", timeout=10)
         if r.status_code == 200:
@@ -59,18 +60,15 @@ def fetch_prices():
     except Exception as e:
         print("Gold API error:", e)
 
-    # EUR/USD from a free FX source
     try:
         r = requests.get("https://api.exchangerate-api.com/v4/latest/EUR", timeout=10)
         if r.status_code == 200:
             data = r.json()
-            # rates["USD"] = how many USD per 1 EUR → this is EURUSD
             if "rates" in data and "USD" in data["rates"]:
                 prices["eurusd"] = float(data["rates"]["USD"])
     except Exception as e:
         print("EURUSD API error:", e)
 
-    # Iranian market - TGJU (values in Rial → convert to Toman)
     try:
         r = requests.get("https://call.tgju.org/ajax.json", timeout=15)
         if r.status_code == 200:
@@ -91,11 +89,9 @@ def fetch_prices():
             prices["mazaneh"] = rial_to_toman("mesghal")
             prices["dirham"] = rial_to_toman("price_aed")
             prices["euro"] = rial_to_toman("price_eur")
-
     except Exception as e:
         print("TGJU error:", e)
 
-    # Fallback: if euro not found from TGJU but we have dollar + eurusd
     if prices["euro"] is None and prices["dollar"] and prices["eurusd"]:
         prices["euro"] = round(prices["dollar"] * prices["eurusd"])
 
@@ -175,19 +171,38 @@ def calculate_signals(prices):
 def get_gspread_client():
     if not GOOGLE_CREDENTIALS_JSON:
         raise ValueError("GOOGLE_CREDENTIALS_JSON is missing")
-    info = json.loads(GOOGLE_CREDENTIALS_JSON)
+
+    raw = GOOGLE_CREDENTIALS_JSON.strip()
+    # Support secrets that were stored with escaped newlines
+    if raw.startswith("'" ) and raw.endswith("'"):
+        raw = raw[1:-1]
+    if "\\n" in raw and "\n" not in raw:
+        raw = raw.replace("\\n", "\n")
+
+    try:
+        info = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"GOOGLE_CREDENTIALS_JSON is not valid JSON: {e}") from e
+
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
     ]
     creds = Credentials.from_service_account_info(info, scopes=scopes)
-    return gspread.authorize(creds)
+    return gspread.authorize(creds), info.get("client_email", "(unknown service account)")
 
 
 def append_to_sheet(prices):
-    print(f"Opening sheet: name='{SHEET_NAME}', worksheet='{WORKSHEET_NAME}'")
-    client = get_gspread_client()
-    spreadsheet = client.open(SHEET_NAME)
+    print(f"SHEET_ID={SHEET_ID!r} SHEET_NAME={SHEET_NAME!r} WORKSHEET={WORKSHEET_NAME!r}")
+    client, sa_email = get_gspread_client()
+    print("Service account:", sa_email)
+
+    if SHEET_ID:
+        spreadsheet = client.open_by_key(SHEET_ID)
+    else:
+        spreadsheet = client.open(SHEET_NAME)
+
+    print("Opened spreadsheet:", spreadsheet.title, spreadsheet.id)
     sheet = spreadsheet.worksheet(WORKSHEET_NAME)
 
     row = [
@@ -195,18 +210,18 @@ def append_to_sheet(prices):
         prices.get("ons"),
         prices.get("dollar"),
         prices.get("dirham"),
-        prices.get("eurusd"),   # یورو به دلار
-        prices.get("euro"),     # یورو (تومان)
+        prices.get("eurusd"),
+        prices.get("euro"),
         prices.get("gold18"),
         prices.get("mazaneh"),
         prices.get("coin"),
     ]
     sheet.append_row(row, value_input_option="USER_ENTERED")
-    print("Row appended to Google Sheet successfully.")
-    print("Row data:", row)
+    print("Row appended successfully:", row)
+    return True, sa_email
 
 
-def send_telegram(prices, signals):
+def send_telegram(prices, signals, sheet_status):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("Telegram credentials missing")
         return
@@ -227,10 +242,12 @@ def send_telegram(prices, signals):
 • مظنه: `{prices.get('mazaneh')}`
 • سکه: `{prices.get('coin')}`
 
-*سیگنال‌ها (بهبودیافته):*
-• طلای ۱۸: *{signals['gold18_signal']}* (حباب واقعی: {fmt(signals['gold18_bubble_real'])})
-• سکه امامی: *{signals['coin_signal']}* (حباب واقعی: {fmt(signals['coin_bubble_real'])})
-• دلار: *{signals['dollar_signal']}* (حباب واقعی: {fmt(signals['dollar_bubble_real'])})
+*سیگنال‌ها:*
+• طلای ۱۸: *{signals['gold18_signal']}* (حباب: {fmt(signals['gold18_bubble_real'])})
+• سکه: *{signals['coin_signal']}* (حباب: {fmt(signals['coin_bubble_real'])})
+• دلار: *{signals['dollar_signal']}* (حباب: {fmt(signals['dollar_bubble_real'])})
+
+*وضعیت شیت:* {sheet_status}
 """
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -240,12 +257,11 @@ def send_telegram(prices, signals):
         "parse_mode": "Markdown",
     }
     r = requests.post(url, json=payload, timeout=15)
-    print("Telegram status:", r.status_code)
+    print("Telegram status:", r.status_code, r.text[:200] if r.text else "")
 
 
 def main():
     print("=== Gold Signal Bot started ===")
-    print(f"SHEET_NAME={SHEET_NAME!r}  WORKSHEET_NAME={WORKSHEET_NAME!r}")
 
     prices = fetch_prices()
     print("Prices:", prices)
@@ -253,13 +269,18 @@ def main():
     signals = calculate_signals(prices)
     print("Signals:", signals)
 
+    sheet_status = "نامشخص"
     try:
-        append_to_sheet(prices)
+        ok, sa_email = append_to_sheet(prices)
+        sheet_status = f"✅ آپدیت شد\n(SA: `{sa_email}`)
+"
     except Exception as e:
-        print("Sheet error:", type(e).__name__, str(e))
+        err = f"{type(e).__name__}: {e}"
+        print("Sheet error:", err)
+        sheet_status = f"❌ خطا: `{err}`"
 
     try:
-        send_telegram(prices, signals)
+        send_telegram(prices, signals, sheet_status)
     except Exception as e:
         print("Telegram error:", type(e).__name__, str(e))
 
