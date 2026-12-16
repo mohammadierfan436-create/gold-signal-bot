@@ -8,6 +8,8 @@ Daily Gold & Currency Signal Bot (Iran Market)
 """
 
 import os
+import sys
+import traceback
 import requests
 import gspread
 from google.oauth2.service_account import Credentials
@@ -18,7 +20,6 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
 
-# Prefer SHEET_ID (spreadsheet key from URL). Name is fallback only.
 SHEET_ID = (os.getenv("SHEET_ID") or "").strip()
 SHEET_NAME = (os.getenv("SHEET_NAME") or "Gold_Sheet_Improved_Logic").strip()
 WORKSHEET_NAME = (os.getenv("WORKSHEET_NAME") or "Daily_Data").strip()
@@ -173,8 +174,7 @@ def get_gspread_client():
         raise ValueError("GOOGLE_CREDENTIALS_JSON is missing")
 
     raw = GOOGLE_CREDENTIALS_JSON.strip()
-    # Support secrets that were stored with escaped newlines
-    if raw.startswith("'" ) and raw.endswith("'"):
+    if raw.startswith("'") and raw.endswith("'"):
         raw = raw[1:-1]
     if "\\n" in raw and "\n" not in raw:
         raw = raw.replace("\\n", "\n")
@@ -221,35 +221,10 @@ def append_to_sheet(prices):
     return True, sa_email
 
 
-def send_telegram(prices, signals, sheet_status):
+def send_telegram_text(text):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("Telegram credentials missing")
-        return
-
-    def fmt(x):
-        return f"{x*100:.2f}%" if x is not None else "—"
-
-    text = f"""📊 *گزارش روزانه طلا و ارز*
-📅 {get_persian_date()}
-
-*قیمت‌ها:*
-• انس: `{prices.get('ons')}`
-• دلار: `{prices.get('dollar')}`
-• درهم: `{prices.get('dirham')}`
-• یورو/دلار: `{prices.get('eurusd')}`
-• یورو: `{prices.get('euro')}`
-• طلای ۱۸: `{prices.get('gold18')}`
-• مظنه: `{prices.get('mazaneh')}`
-• سکه: `{prices.get('coin')}`
-
-*سیگنال‌ها:*
-• طلای ۱۸: *{signals['gold18_signal']}* (حباب: {fmt(signals['gold18_bubble_real'])})
-• سکه: *{signals['coin_signal']}* (حباب: {fmt(signals['coin_bubble_real'])})
-• دلار: *{signals['dollar_signal']}* (حباب: {fmt(signals['dollar_bubble_real'])})
-
-*وضعیت شیت:* {sheet_status}
-"""
-
+        return False
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
@@ -257,7 +232,46 @@ def send_telegram(prices, signals, sheet_status):
         "parse_mode": "Markdown",
     }
     r = requests.post(url, json=payload, timeout=15)
-    print("Telegram status:", r.status_code, r.text[:200] if r.text else "")
+    print("Telegram status:", r.status_code)
+    return r.status_code == 200
+
+
+def send_telegram(prices, signals, sheet_status):
+    def fmt(x):
+        return f"{x * 100:.2f}%" if x is not None else "—"
+
+    text = (
+        f"📊 *گزارش روزانه طلا و ارز*\n"
+        f"📅 {get_persian_date()}\n\n"
+        f"*قیمت‌ها:*\n"
+        f"• انس: `{prices.get('ons')}`\n"
+        f"• دلار: `{prices.get('dollar')}`\n"
+        f"• درهم: `{prices.get('dirham')}`\n"
+        f"• یورو/دلار: `{prices.get('eurusd')}`\n"
+        f"• یورو: `{prices.get('euro')}`\n"
+        f"• طلای ۱۸: `{prices.get('gold18')}`\n"
+        f"• مظنه: `{prices.get('mazaneh')}`\n"
+        f"• سکه: `{prices.get('coin')}`\n\n"
+        f"*سیگنال‌ها:*\n"
+        f"• طلای ۱۸: *{signals['gold18_signal']}* (حباب: {fmt(signals['gold18_bubble_real'])})\n"
+        f"• سکه: *{signals['coin_signal']}* (حباب: {fmt(signals['coin_bubble_real'])})\n"
+        f"• دلار: *{signals['dollar_signal']}* (حباب: {fmt(signals['dollar_bubble_real'])})\n\n"
+        f"*وضعیت شیت:* {sheet_status}"
+    )
+    send_telegram_text(text)
+
+
+def notify_failure(error_msg):
+    text = (
+        f"⚠️ *خطا در اجرای ربات طلا*\n"
+        f"📅 {get_persian_date()}\n\n"
+        f"`{error_msg}`\n\n"
+        f"لطفاً لاگ Actions را چک کن."
+    )
+    try:
+        send_telegram_text(text)
+    except Exception as e:
+        print("Failed to send failure notification:", e)
 
 
 def main():
@@ -272,20 +286,26 @@ def main():
     sheet_status = "نامشخص"
     try:
         ok, sa_email = append_to_sheet(prices)
-        sheet_status = f"✅ آپدیت شد\n(SA: `{sa_email}`)
-"
+        sheet_status = f"✅ آپدیت شد (SA: {sa_email})"
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
         print("Sheet error:", err)
-        sheet_status = f"❌ خطا: `{err}`"
+        sheet_status = f"❌ خطا: {err}"
 
     try:
         send_telegram(prices, signals, sheet_status)
     except Exception as e:
         print("Telegram error:", type(e).__name__, str(e))
+        raise
 
     print("=== Done ===")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        print("FATAL:", type(e).__name__, str(e))
+        traceback.print_exc()
+        notify_failure(f"{type(e).__name__}: {e}")
+        sys.exit(1)
